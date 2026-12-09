@@ -11,8 +11,8 @@ import aiohttp
 import streamlit as st
 import websockets
 from libsql_client import create_client_sync
-
 from quant_engine import CommittedSignal, QuantEngine
+from micro_imbalance import MicroImbalanceEngine
 
 logger = logging.getLogger("StreamManager")
 
@@ -64,6 +64,7 @@ class BinanceFuturesStreamManager:
     def __init__(self, active_symbol: str = "BTCUSDT"):
         self.active_symbol = active_symbol.upper()
         self.engines: Dict[str, QuantEngine] = {sym: QuantEngine() for sym in WATCHLIST_SYMBOLS}
+        self.micro_engine = MicroImbalanceEngine()
         self._lock = threading.Lock()
         self._latest_states: Dict[str, Dict[str, Any]] = {sym: {} for sym in WATCHLIST_SYMBOLS}
         self._connection_status: str = "INITIALIZING"
@@ -784,6 +785,9 @@ class BinanceFuturesStreamManager:
                 "msg_count": self._msg_count,
             }
 
+    def get_micro_snapshot(self, target_symbol: str) -> Dict[str, Any]:
+        return self.micro_engine.get_micro_snapshot(target_symbol)
+
     def _run_background_loop(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -859,6 +863,18 @@ class BinanceFuturesStreamManager:
                                             if metrics:
                                                 self._filter_and_log_signals(sym, eng, metrics)
                                                 self._latest_states[sym] = metrics
+                                                try:
+                                                    now_ts = time.time()
+                                                    mid_price = metrics["mid_price"]
+                                                    self.micro_engine.on_depth_update(
+                                                        sym,
+                                                        bids,
+                                                        asks,
+                                                        mid_price,
+                                                        now_ts,
+                                                    )
+                                                except Exception:
+                                                    pass
                                                 self._update_active_trades_telemetry(
                                                     sym,
                                                     metrics["mid_price"],
@@ -926,6 +942,18 @@ class BinanceFuturesStreamManager:
                                 if metrics:
                                     self._filter_and_log_signals(sym, eng, metrics)
                                     self._latest_states[sym] = metrics
+                                    try:
+                                        now_ts = time.time()
+                                        mid_price = metrics["mid_price"]
+                                        self.micro_engine.on_depth_update(
+                                            sym,
+                                            bids,
+                                            asks,
+                                            mid_price,
+                                            now_ts,
+                                        )
+                                    except Exception:
+                                        pass
                                     self._update_active_trades_telemetry(
                                         sym,
                                         metrics["mid_price"],

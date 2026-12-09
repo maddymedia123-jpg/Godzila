@@ -812,6 +812,49 @@ with tab_student:
         m3.metric("L2 Imbalance / Vol", f"{imbalance:+.3f} | {garch_vol*100:.2f}%")
         m4.metric("Stream Ticks", f"{snap.get('msg_count', 0):,}")
 
+        micro_snap = manager.get_micro_snapshot(coin)
+        st.markdown("---")
+        st.subheader("⚖️ Micro-Structure Scalp Radar (1M · 5M)")
+
+        radar_col_1m, radar_col_5m = st.columns(2)
+        for column, label, title in (
+            (radar_col_1m, "1m", "1M"),
+            (radar_col_5m, "5m", "5M"),
+        ):
+            profile = micro_snap.get(label, {})
+            regime = str(profile.get("regime", "NEUTRAL / CHOP"))
+            if regime == "BULLISH PRESSURE":
+                badge_color = "#34d399"
+            elif regime == "BEARISH PRESSURE":
+                badge_color = "#f87171"
+            elif regime == "INTRA-BAR REVERSAL":
+                badge_color = "#facc15"
+            else:
+                badge_color = "#38bdf8"
+
+            with column:
+                st.markdown(
+                    f"<div style='border:1px solid #1e3a5f;border-radius:10px;padding:14px;background:#070e16;'>"
+                    f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
+                    f"<strong style='color:#ffffff;font-size:16px;'>{title} Order Book</strong>"
+                    f"<span style='color:{badge_color};border:1px solid {badge_color};border-radius:999px;"
+                    f"padding:4px 8px;font-size:11px;font-weight:900;'>{regime}</span>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+                a, b = st.columns(2)
+                a.metric("Composite (S_T)", f"{float(profile.get('S_T', 0.0)):+.4f}")
+                b.metric("Mean Imbalance (I_bar)", f"{float(profile.get('I_bar', 0.0)):+.4f}")
+                c, d = st.columns(2)
+                c.metric("Persistence (Pi_T)", f"{float(profile.get('Pi_T', 0.0))*100:+.1f}%")
+                d.metric("Intra-Bar Shift (dI_T)", f"{float(profile.get('dI_T', 0.0)):+.4f}")
+                coverage = max(0.0, min(100.0, float(profile.get("window_coverage_pct", 0.0))))
+                st.progress(coverage / 100.0, text=f"Window warm-up: {coverage:.1f}%")
+                st.caption(
+                    f"{int(profile.get('sample_count', 0)):,} window samples"
+                )
+                st.markdown("</div>", unsafe_allow_html=True)
+
         st.markdown("---")
 
         st.subheader(f"🔥 {coin} Liquidation Clusters (Own Coin Levels)")
