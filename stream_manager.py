@@ -788,6 +788,9 @@ class BinanceFuturesStreamManager:
     def get_micro_snapshot(self, target_symbol: str) -> Dict[str, Any]:
         return self.micro_engine.get_micro_snapshot(target_symbol)
 
+    def get_scalp_signals(self, target_symbol: str) -> Dict[str, Any]:
+        return self.micro_engine.get_scalp_signals(target_symbol)
+
     def _run_background_loop(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)

@@ -725,10 +725,11 @@ with hdr_col3:
     st.write("")
     auto_refresh = st.toggle("⚡ Real-Time Stream (1.5s)", value=True)
 
-tab_student, tab_pro, tab_vault = st.tabs([
+tab_student, tab_pro, tab_vault, tab_scalp = st.tabs([
     "🎯 Godzilla Prioritized Signal Terminal (1H · 4H)",
     "🔬 Godzilla Order Book & Audit Terminal",
     "💾 Persistent Backtest & Accuracy Vault (Turso)",
+    "Scalp Signals (1M · 5M)",
 ])
 
 with tab_student:
@@ -811,49 +812,6 @@ with tab_student:
         m2.metric("1H / 4H / 1D Bias", f"{tf_bias.get('1H', '—')} / {tf_bias.get('4H', '—')} / {tf_bias.get('1D', '—')}")
         m3.metric("L2 Imbalance / Vol", f"{imbalance:+.3f} | {garch_vol*100:.2f}%")
         m4.metric("Stream Ticks", f"{snap.get('msg_count', 0):,}")
-
-        micro_snap = manager.get_micro_snapshot(coin)
-        st.markdown("---")
-        st.subheader("⚖️ Micro-Structure Scalp Radar (1M · 5M)")
-
-        radar_col_1m, radar_col_5m = st.columns(2)
-        for column, label, title in (
-            (radar_col_1m, "1m", "1M"),
-            (radar_col_5m, "5m", "5M"),
-        ):
-            profile = micro_snap.get(label, {})
-            regime = str(profile.get("regime", "NEUTRAL / CHOP"))
-            if regime == "BULLISH PRESSURE":
-                badge_color = "#34d399"
-            elif regime == "BEARISH PRESSURE":
-                badge_color = "#f87171"
-            elif regime == "INTRA-BAR REVERSAL":
-                badge_color = "#facc15"
-            else:
-                badge_color = "#38bdf8"
-
-            with column:
-                st.markdown(
-                    f"<div style='border:1px solid #1e3a5f;border-radius:10px;padding:14px;background:#070e16;'>"
-                    f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
-                    f"<strong style='color:#ffffff;font-size:16px;'>{title} Order Book</strong>"
-                    f"<span style='color:{badge_color};border:1px solid {badge_color};border-radius:999px;"
-                    f"padding:4px 8px;font-size:11px;font-weight:900;'>{regime}</span>"
-                    f"</div>",
-                    unsafe_allow_html=True,
-                )
-                a, b = st.columns(2)
-                a.metric("Composite (S_T)", f"{float(profile.get('S_T', 0.0)):+.4f}")
-                b.metric("Mean Imbalance (I_bar)", f"{float(profile.get('I_bar', 0.0)):+.4f}")
-                c, d = st.columns(2)
-                c.metric("Persistence (Pi_T)", f"{float(profile.get('Pi_T', 0.0))*100:+.1f}%")
-                d.metric("Intra-Bar Shift (dI_T)", f"{float(profile.get('dI_T', 0.0)):+.4f}")
-                coverage = max(0.0, min(100.0, float(profile.get("window_coverage_pct", 0.0))))
-                st.progress(coverage / 100.0, text=f"Window warm-up: {coverage:.1f}%")
-                st.caption(
-                    f"{int(profile.get('sample_count', 0)):,} window samples"
-                )
-                st.markdown("</div>", unsafe_allow_html=True)
 
         st.markdown("---")
 
@@ -1132,6 +1090,93 @@ with tab_pro:
     with ob_col2:
         st.markdown("**Top Asks (Price, Size)**")
         st.dataframe(pro_metrics.get("raw_asks", [])[:15], width="stretch")
+
+with tab_scalp:
+    @st.fragment(run_every=1.5 if auto_refresh else None)
+    def render_scalp_signals():
+        coin = st.session_state.student_coin
+        scalp_data = manager.get_scalp_signals(coin)
+
+        scalp_col_1m, scalp_col_5m = st.columns(2)
+        for column, tf, title in (
+            (scalp_col_1m, "1m", "1M Scalp Signal"),
+            (scalp_col_5m, "5m", "5M Scalp Signal"),
+        ):
+            signal = scalp_data.get(tf)
+            with column:
+                if signal is None:
+                    st.markdown(
+                        "<div style='border:1px solid #1e3a5f;border-radius:10px;"
+                        "padding:18px;background:#070e16;color:#94a3b8;font-weight:800;'>"
+                        "Scanning 1M / 5M order flow — awaiting confirmed setup"
+                        "</div>",
+                        unsafe_allow_html=True,
+                    )
+                    continue
+
+                direction = str(signal.get("direction", ""))
+                direction_color = "#34d399" if direction == "LONG" else "#f87171"
+                status = str(signal.get("status", "ACTIVE"))
+                status_color = "#34d399" if status not in ("STOPPED OUT", "TP1/TP2 SECURED") else "#f87171"
+                timestamp = float(signal.get("timestamp", 0.0))
+                pkt_time = datetime.fromtimestamp(timestamp + 18000, tz=timezone.utc).strftime(
+                    "%a %H:%M:%S PKT"
+                ).upper() if timestamp > 0 else "—"
+
+                tp1_hit = bool(signal.get("tp1_hit", False))
+                tp2_hit = bool(signal.get("tp2_hit", False))
+                tp3_hit = bool(signal.get("tp3_hit", False))
+                tp1_text = f"{'✅ ' if tp1_hit else ''}{fmt_px(signal.get('tp1', 0.0))}"
+                tp2_text = f"{'✅ ' if tp2_hit else ''}{fmt_px(signal.get('tp2', 0.0))}"
+                tp3_text = f"{'✅ ' if tp3_hit else ''}{fmt_px(signal.get('tp3', 0.0))}"
+
+                st.markdown(
+                    "<div style='border:1px solid #1e3a5f;border-radius:10px;"
+                    "padding:14px;background:#070e16;'>"
+                    f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
+                    f"<strong style='color:#ffffff;font-size:16px;'>{title}</strong>"
+                    f"<span style='color:{direction_color};border:1px solid {direction_color};"
+                    f"border-radius:999px;padding:4px 8px;font-size:11px;font-weight:900;'>{direction}</span>"
+                    f"</div>"
+                    f"<div style='margin-top:8px;color:{status_color};font-weight:900;'>{status}</div>"
+                    f"<div style='color:#94a3b8;margin:4px 0 10px 0;font-size:12px;'>{pkt_time}</div>"
+                    f"<div style='color:#ffffff;font-weight:800;'>Entry: {fmt_px(signal.get('entry', 0.0))}</div>"
+                    f"<div style='color:#f87171;font-weight:800;'>SL: {fmt_px(signal.get('sl', 0.0))}</div>"
+                    f"<div style='color:#34d399;font-weight:800;'>TP1: {tp1_text}</div>"
+                    f"<div style='color:#34d399;font-weight:800;'>TP2: {tp2_text}</div>"
+                    f"<div style='color:#34d399;font-weight:800;'>TP3: {tp3_text}</div>"
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+
+        st.markdown("---")
+        closed = scalp_data.get("recent_closed", [])
+        if closed:
+            rows = []
+            for record in reversed(closed):
+                timestamp = float(record.get("timestamp", record.get("closed_at", 0.0)))
+                time_text = datetime.fromtimestamp(timestamp + 18000, tz=timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M PKT"
+                ).upper() if timestamp > 0 else "—"
+                rows.append({
+                    "Time": time_text,
+                    "TF": str(record.get("tf", "—")).upper(),
+                    "Side": str(record.get("direction", "—")),
+                    "Entry": fmt_px(record.get("entry", 0.0)),
+                    "SL": fmt_px(record.get("sl", 0.0)),
+                    "TP1": fmt_px(record.get("tp1", 0.0)),
+                    "TP2": fmt_px(record.get("tp2", 0.0)),
+                    "TP3": fmt_px(record.get("tp3", 0.0)),
+                    "Outcome": str(record.get("outcome", record.get("status", "—"))),
+                })
+            st.dataframe(rows, hide_index=True, width="stretch")
+        else:
+            st.markdown(
+                "<div style='color:#94a3b8;font-weight:700;'>No closed 1M / 5M test signals yet.</div>",
+                unsafe_allow_html=True,
+            )
+
+    render_scalp_signals()
 
 with tab_vault:
     st.subheader("💾 Persistent Backtest & Accuracy Audit Vault (Turso + Local Backup)")

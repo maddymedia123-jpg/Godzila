@@ -10,6 +10,9 @@ class MicroImbalanceEngine:
         self._lock = threading.Lock()
         self._history: Dict[str, Deque[Tuple[float, float, float, float]]] = {}
         self._retention_seconds = 310.0
+        self.active_scalp_signals: Dict[str, Dict[str, dict]] = {}
+        self.scalp_history: Deque[dict] = deque(maxlen=30)
+        self._scalp_cooldowns: Dict[Tuple[str, str], float] = {}
 
     @staticmethod
     def _top_levels(
@@ -68,6 +71,8 @@ class MicroImbalanceEngine:
             mid = float(mid_price)
         except (TypeError, ValueError):
             return
+        if mid <= 0.0:
+            return
 
         i_1m = self._tick_imbalance(raw_bids, raw_asks, 0.45)
         i_5m = self._tick_imbalance(raw_bids, raw_asks, 0.15)
@@ -82,6 +87,208 @@ class MicroImbalanceEngine:
             )
             history.clear()
             history.extend(retained)
+            history_copy = list(history)
+
+        self._update_active_scalp_signals(symbol, mid, now)
+
+        profile_1m = self._profile_snapshot(history_copy, 60.0, 0.20, 1, now)
+        profile_5m = self._profile_snapshot(history_copy, 300.0, 0.15, 2, now)
+        with self._lock:
+            self._maybe_generate_scalp_signal(
+                symbol,
+                "1m",
+                profile_1m,
+                history_copy,
+                60.0,
+                mid,
+                now,
+            )
+            self._maybe_generate_scalp_signal(
+                symbol,
+                "5m",
+                profile_5m,
+                history_copy,
+                300.0,
+                mid,
+                now,
+            )
+
+    def _close_scalp_signal(
+        self,
+        symbol: str,
+        tf: str,
+        signal: dict,
+        outcome: str,
+        now: float,
+    ) -> None:
+        closed = dict(signal)
+        closed["status"] = outcome
+        closed["outcome"] = outcome
+        closed["closed_at"] = now
+        closed["symbol"] = symbol
+        closed["tf"] = tf
+        closed["side"] = signal["direction"]
+        self.scalp_history.append(closed)
+        active = self.active_scalp_signals.setdefault(symbol, {})
+        active.pop(tf, None)
+        self._scalp_cooldowns[(symbol, tf)] = now
+
+    def _update_active_scalp_signals(
+        self,
+        symbol: str,
+        mid_price: float,
+        now: float,
+    ) -> None:
+        with self._lock:
+            active = self.active_scalp_signals.setdefault(symbol, {})
+            for tf in ("1m", "5m"):
+                signal = active.get(tf)
+                if signal is None:
+                    continue
+
+                direction = signal["direction"]
+                tp1 = float(signal["tp1"])
+                tp2 = float(signal["tp2"])
+                tp3 = float(signal["tp3"])
+                stop_loss = float(signal["sl"])
+
+                if direction == "LONG":
+                    if mid_price >= tp1:
+                        signal["tp1_hit"] = True
+                    if mid_price >= tp2:
+                        signal["tp2_hit"] = True
+                    if mid_price >= tp3:
+                        signal["tp3_hit"] = True
+                        self._close_scalp_signal(symbol, tf, signal, "TP3 HIT", now)
+                        continue
+                    if mid_price <= stop_loss:
+                        outcome = (
+                            "TP1/TP2 SECURED"
+                            if signal["tp1_hit"] or signal["tp2_hit"]
+                            else "STOPPED OUT"
+                        )
+                        self._close_scalp_signal(symbol, tf, signal, outcome, now)
+                        continue
+                else:
+                    if mid_price <= tp1:
+                        signal["tp1_hit"] = True
+                    if mid_price <= tp2:
+                        signal["tp2_hit"] = True
+                    if mid_price <= tp3:
+                        signal["tp3_hit"] = True
+                        self._close_scalp_signal(symbol, tf, signal, "TP3 HIT", now)
+                        continue
+                    if mid_price >= stop_loss:
+                        outcome = (
+                            "TP1/TP2 SECURED"
+                            if signal["tp1_hit"] or signal["tp2_hit"]
+                            else "STOPPED OUT"
+                        )
+                        self._close_scalp_signal(symbol, tf, signal, outcome, now)
+                        continue
+
+                expiry_seconds = 300.0 if tf == "1m" else 1200.0
+                if now - float(signal["timestamp"]) >= expiry_seconds:
+                    self._close_scalp_signal(symbol, tf, signal, "EXPIRED", now)
+                    continue
+
+                if signal["tp2_hit"]:
+                    signal["status"] = "TP2 HIT"
+                elif signal["tp1_hit"]:
+                    signal["status"] = "TP1 HIT"
+                else:
+                    signal["status"] = "ACTIVE"
+
+    def _maybe_generate_scalp_signal(
+        self,
+        symbol: str,
+        tf: str,
+        profile: dict,
+        history: Sequence[Tuple[float, float, float, float]],
+        window_seconds: float,
+        entry_price: float,
+        now: float,
+    ) -> None:
+        active = self.active_scalp_signals.setdefault(symbol, {})
+        if tf in active:
+            return
+
+        if float(profile.get("window_coverage_pct", 0.0)) < 80.0:
+            return
+
+        cooldown_seconds = 60.0 if tf == "1m" else 300.0
+        last_trigger = self._scalp_cooldowns.get((symbol, tf), 0.0)
+        if now - last_trigger < cooldown_seconds:
+            return
+
+        score = float(profile.get("S_T", 0.0))
+        persistence = float(profile.get("Pi_T", 0.0))
+        if score >= 0.30 and persistence >= 0.50:
+            direction = "LONG"
+        elif score <= -0.30 and persistence <= -0.50:
+            direction = "SHORT"
+        else:
+            return
+
+        window_records = [
+            record for record in history
+            if now - window_seconds <= record[0] <= now
+        ]
+        mid_prices = [float(record[3]) for record in window_records]
+        if not mid_prices:
+            mid_prices = [entry_price]
+        tick_range = max(mid_prices) - min(mid_prices)
+
+        if tf == "1m":
+            sl_dist = max(tick_range * 0.85, entry_price * 0.0018)
+        else:
+            sl_dist = max(tick_range * 1.00, entry_price * 0.0032)
+        if sl_dist <= 0.0:
+            return
+
+        if direction == "LONG":
+            sl = entry_price - sl_dist
+            tp1 = entry_price + 1.5 * sl_dist
+            tp2 = entry_price + 2.5 * sl_dist
+            tp3 = entry_price + 3.5 * sl_dist
+        else:
+            sl = entry_price + sl_dist
+            tp1 = entry_price - 1.5 * sl_dist
+            tp2 = entry_price - 2.5 * sl_dist
+            tp3 = entry_price - 3.5 * sl_dist
+
+        active[tf] = {
+            "timestamp": now,
+            "direction": direction,
+            "entry": entry_price,
+            "entry_price": entry_price,
+            "sl": sl,
+            "stop_loss": sl,
+            "tp1": tp1,
+            "tp2": tp2,
+            "tp3": tp3,
+            "status": "ACTIVE",
+            "tp1_hit": False,
+            "tp2_hit": False,
+            "tp3_hit": False,
+        }
+        self._scalp_cooldowns[(symbol, tf)] = now
+
+    def get_scalp_signals(self, symbol: str) -> dict:
+        symbol = symbol.upper()
+        now = time.time()
+        with self._lock:
+            active = self.active_scalp_signals.setdefault(symbol, {})
+            result = {
+                "1m": dict(active["1m"]) if "1m" in active else None,
+                "5m": dict(active["5m"]) if "5m" in active else None,
+                "recent_closed": [
+                    dict(record)
+                    for record in list(self.scalp_history)[-10:]
+                    if record.get("symbol") == symbol
+                ][-10:],
+            }
+        return result
 
     @staticmethod
     def _duration_weighted_mean(
