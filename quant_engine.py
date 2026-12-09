@@ -61,6 +61,8 @@ class QuantEngine:
         self.trade_buffer: deque = deque(maxlen=20000)
         self.audit_logbook: deque = deque(maxlen=200)
         self.emitted_signals_queue: deque = deque(maxlen=200)
+        self._previous_weighted_liquidity: Optional[Tuple[float, float, float]] = None
+        self.spoof_cooldown_until: float = 0.0
 
         self.garch_sigma: float = 0.0045
         self.garch_last_fit: float = 0.0
@@ -128,9 +130,9 @@ class QuantEngine:
         if tf_label not in ("1H", "4H", "1D") or len(ohlcv_rows) < 25:
             return
 
-        highs = np.array([r[1] for r in ohlcv_rows], dtype=np.float64)
-        lows = np.array([r[2] for r in ohlcv_rows], dtype=np.float64)
-        closes = np.array([r[3] for r in ohlcv_rows], dtype=np.float64)
+        highs = np.array([r[0] for r in ohlcv_rows], dtype=np.float64)
+        lows = np.array([r[1] for r in ohlcv_rows], dtype=np.float64)
+        closes = np.array([r[2] for r in ohlcv_rows], dtype=np.float64)
         self.tf_closes[tf_label] = closes[-40:].tolist()
 
         if len(closes) >= 15 and tf_label != "1D":
@@ -189,6 +191,22 @@ class QuantEngine:
                 break
             cvd += -qty if is_buyer_maker else qty
         return cvd
+
+    def _rolling_trade_extremes(
+        self,
+        now: float,
+        window_sec: float = 180.0,
+    ) -> Optional[Tuple[float, float]]:
+        cutoff = now - window_sec
+        prices = []
+        for ts, price, _, _ in reversed(self.trade_buffer):
+            if ts < cutoff:
+                break
+            if ts <= now:
+                prices.append(price)
+        if not prices:
+            return None
+        return min(prices), max(prices)
 
     def detect_momentum_warning(self, imb: float, cvd_3m: float) -> Tuple[str, str]:
         h1_bias = self.tf_bias.get("1H", "CALIBRATING")
@@ -346,6 +364,47 @@ class QuantEngine:
         self.emitted_signals_queue.clear()
         return items
 
+    def _update_spoof_cooldown(
+        self,
+        now: float,
+        weighted_bid: float,
+        weighted_ask: float,
+    ) -> None:
+        previous = self._previous_weighted_liquidity
+        self._previous_weighted_liquidity = (weighted_bid, weighted_ask, now)
+        if previous is None:
+            return
+
+        previous_bid, previous_ask, previous_ts = previous
+        if now < previous_ts or now - previous_ts > 2.0:
+            return
+
+        executed_sell_volume = 0.0
+        executed_buy_volume = 0.0
+        for trade_ts, _, quantity, is_buyer_maker in reversed(self.trade_buffer):
+            if trade_ts < previous_ts:
+                break
+            if trade_ts > now:
+                continue
+            if is_buyer_maker:
+                executed_sell_volume += quantity
+            else:
+                executed_buy_volume += quantity
+
+        bid_drop = previous_bid - weighted_bid
+        ask_drop = previous_ask - weighted_ask
+        spoof_detected = (
+            previous_bid > 0.0
+            and bid_drop / previous_bid > 0.45
+            and executed_sell_volume < bid_drop
+        ) or (
+            previous_ask > 0.0
+            and ask_drop / previous_ask > 0.45
+            and executed_buy_volume < ask_drop
+        )
+        if spoof_detected:
+            self.spoof_cooldown_until = now + 15.0
+
     def process_orderbook(
         self,
         timestamp_sec: float,
@@ -375,6 +434,7 @@ class QuantEngine:
         n_a = min(len(asks), self.depth_levels)
         w_bid = float(np.dot(self.weights[:n_b], [b[1] for b in bids[:n_b]]))
         w_ask = float(np.dot(self.weights[:n_a], [a[1] for a in asks[:n_a]]))
+        self._update_spoof_cooldown(timestamp_sec, w_bid, w_ask)
         denom = w_bid + w_ask
         imbalance_t = float((w_bid - w_ask) / denom) if denom > 0 else 0.0
 
@@ -389,22 +449,29 @@ class QuantEngine:
                 )
 
         if scanner_active:
-            for tf_key in ("4H", "1H"):
-                self._evaluate_tf_signal(
-                    tf_key,
-                    timestamp_sec,
-                    symbol,
-                    mid_price,
-                    best_bid,
-                    best_ask,
-                    phi_t,
-                    imbalance_t,
-                    cvd_3m,
-                    student_balance,
-                    squeeze_state,
-                    squeeze_msg,
-                    momentum_msg,
-                )
+            if timestamp_sec < self.spoof_cooldown_until:
+                for tf_key in ("4H", "1H"):
+                    self.status_by_tf[tf_key] = (
+                        f"NO SIGNAL — SPOOF FILTER COOLDOWN "
+                        f"({self.spoof_cooldown_until - timestamp_sec:.1f}s)"
+                    )
+            else:
+                for tf_key in ("4H", "1H"):
+                    self._evaluate_tf_signal(
+                        tf_key,
+                        timestamp_sec,
+                        symbol,
+                        mid_price,
+                        best_bid,
+                        best_ask,
+                        phi_t,
+                        imbalance_t,
+                        cvd_3m,
+                        student_balance,
+                        squeeze_state,
+                        squeeze_msg,
+                        momentum_msg,
+                    )
 
         prioritized_signals = self.get_prioritized_signals()
 
@@ -449,9 +516,17 @@ class QuantEngine:
     def compute_tf_position_sizing(self, tf_label: str, entry: float, balance: float, risk_pct: float, lev: int):
         atr_val = self.tf_atr.get(tf_label, 0.0)
         if tf_label == "1H":
-            sl_dist = max(atr_val * 1.25, self.garch_k * self.garch_sigma * entry * 1.5, entry * 0.0085)
+            blended_distance = (
+                0.5 * (atr_val * 1.1)
+                + 0.5 * (self.garch_k * self.garch_sigma * entry * 1.3)
+            )
+            sl_dist = min(max(blended_distance, entry * 0.0065), entry * 0.016)
         else:
-            sl_dist = max(atr_val * 1.40, self.garch_k * self.garch_sigma * entry * 2.5, entry * 0.0150)
+            blended_distance = (
+                0.5 * (atr_val * 1.25)
+                + 0.5 * (self.garch_k * self.garch_sigma * entry * 2.0)
+            )
+            sl_dist = min(max(blended_distance, entry * 0.011), entry * 0.026)
 
         risk_usd = balance * (risk_pct / 100.0)
         units = risk_usd / sl_dist
@@ -509,6 +584,21 @@ class QuantEngine:
             return
 
         direction = "LONG" if bias == "BULLISH" else "SHORT"
+        closes = self.tf_closes.get(tf_label, [])
+        if len(closes) >= 3 and atr_val > 0.0:
+            close = float(closes[-1])
+            close_2_bars_ago = float(closes[-3])
+            if direction == "LONG" and close - close_2_bars_ago > 2.2 * atr_val:
+                self.status_by_tf[tf_label] = (
+                    f"NO SIGNAL — {tf_label} UPSIDE SPIKE EXHAUSTION"
+                )
+                return
+            if direction == "SHORT" and close_2_bars_ago - close > 2.2 * atr_val:
+                self.status_by_tf[tf_label] = (
+                    f"NO SIGNAL — {tf_label} DOWNSIDE SPIKE EXHAUSTION"
+                )
+                return
+
         three_tf_aligned = h4_bias == bias and d1_bias == bias
 
         if tf_label == "1H":
@@ -538,10 +628,29 @@ class QuantEngine:
             self.status_by_tf[tf_label] = f"NO NEW SIGNAL — {tf_label} COOLDOWN ({mins_left}m left)"
             return
 
-        if direction == "LONG" and rsi_val > 72.0:
+        if tf_label == "1H":
+            if direction == "LONG" and not 35.0 <= rsi_val <= 62.0:
+                self.status_by_tf[tf_label] = (
+                    f"NO SIGNAL — 1H LONG RSI OUTSIDE PULLBACK RANGE ({rsi_val:.1f})"
+                )
+                return
+            if direction == "SHORT" and not 38.0 <= rsi_val <= 65.0:
+                self.status_by_tf[tf_label] = (
+                    f"NO SIGNAL — 1H SHORT RSI OUTSIDE PULLBACK RANGE ({rsi_val:.1f})"
+                )
+                return
+
+            if atr_val <= 0.0 or not closes:
+                self.status_by_tf[tf_label] = "NO SIGNAL — 1H ATR / EMA21 NOT READY"
+                return
+            ema21 = self._compute_ema(np.asarray(closes[-60:], dtype=np.float64), 21)
+            if abs(mid - ema21) > 0.75 * atr_val:
+                self.status_by_tf[tf_label] = "NO SIGNAL — 1H PRICE OUTSIDE EMA21 PULLBACK ZONE"
+                return
+        elif direction == "LONG" and rsi_val > 72.0:
             self.status_by_tf[tf_label] = f"NO SIGNAL — {tf_label} RSI OVERBOUGHT ({rsi_val:.1f})"
             return
-        if direction == "SHORT" and rsi_val < 28.0:
+        elif direction == "SHORT" and rsi_val < 28.0:
             self.status_by_tf[tf_label] = f"NO SIGNAL — {tf_label} RSI OVERSOLD ({rsi_val:.1f})"
             return
 
@@ -549,13 +658,44 @@ class QuantEngine:
             self.status_by_tf[tf_label] = f"NO SIGNAL — {tf_label} SPREAD TOO WIDE ({phi_t:.5f})"
             return
 
-        req_imb = max(self.imbalance_threshold, 0.22) if tf_label == "1H" else max(self.imbalance_threshold * 0.85, 0.18)
-        if direction == "LONG" and (imb < req_imb or cvd_3m <= 0):
-            self.status_by_tf[tf_label] = f"NO SIGNAL — {tf_label} LONG AWAITING DUAL FLOW (Imb {imb:+.2f}, CVD {cvd_3m:+.1f})"
-            return
-        if direction == "SHORT" and (imb > -req_imb or cvd_3m >= 0):
-            self.status_by_tf[tf_label] = f"NO SIGNAL — {tf_label} SHORT AWAITING DUAL FLOW (Imb {imb:+.2f}, CVD {cvd_3m:+.1f})"
-            return
+        if tf_label == "1H":
+            trade_extremes = self._rolling_trade_extremes(now, 180.0)
+            if direction == "LONG":
+                bullish_absorption = (
+                    trade_extremes is not None
+                    and imb >= 0.24
+                    and cvd_3m < 0.0
+                    and mid >= trade_extremes[0]
+                )
+                confirmed_flow = imb >= 0.26 and cvd_3m > 0.0 and rsi_val <= 58.0
+                if not bullish_absorption and not confirmed_flow:
+                    self.status_by_tf[tf_label] = (
+                        f"NO SIGNAL — 1H LONG AWAITING ABSORPTION / CONFIRMED FLOW "
+                        f"(Imb {imb:+.2f}, CVD {cvd_3m:+.1f})"
+                    )
+                    return
+            else:
+                bearish_absorption = (
+                    trade_extremes is not None
+                    and imb <= -0.24
+                    and cvd_3m > 0.0
+                    and mid <= trade_extremes[1]
+                )
+                confirmed_flow = imb <= -0.26 and cvd_3m < 0.0 and rsi_val >= 42.0
+                if not bearish_absorption and not confirmed_flow:
+                    self.status_by_tf[tf_label] = (
+                        f"NO SIGNAL — 1H SHORT AWAITING ABSORPTION / CONFIRMED FLOW "
+                        f"(Imb {imb:+.2f}, CVD {cvd_3m:+.1f})"
+                    )
+                    return
+        else:
+            req_imb = max(self.imbalance_threshold * 0.85, 0.18)
+            if direction == "LONG" and (imb < req_imb or cvd_3m <= 0):
+                self.status_by_tf[tf_label] = f"NO SIGNAL — {tf_label} LONG AWAITING DUAL FLOW (Imb {imb:+.2f}, CVD {cvd_3m:+.1f})"
+                return
+            if direction == "SHORT" and (imb > -req_imb or cvd_3m >= 0):
+                self.status_by_tf[tf_label] = f"NO SIGNAL — {tf_label} SHORT AWAITING DUAL FLOW (Imb {imb:+.2f}, CVD {cvd_3m:+.1f})"
+                return
 
         self.status_by_tf[tf_label] = f"ACTIVE {tf_label} {direction} SIGNAL (HTF + DUAL ORDER FLOW CONFIRMED)"
 
@@ -565,14 +705,14 @@ class QuantEngine:
 
         if direction == "LONG":
             sl = entry - sl_dist
-            tp1 = entry + sl_dist * 1.50
-            tp2 = entry + sl_dist * 2.50
-            tp3 = entry + sl_dist * 4.00
+            tp1 = entry + sl_dist
+            tp2 = entry + sl_dist * 1.8
+            tp3 = entry + sl_dist * 2.6
         else:
             sl = entry + sl_dist
-            tp1 = entry - sl_dist * 1.50
-            tp2 = entry - sl_dist * 2.50
-            tp3 = entry - sl_dist * 4.00
+            tp1 = entry - sl_dist
+            tp2 = entry - sl_dist * 1.8
+            tp3 = entry - sl_dist * 2.6
 
         if tf_label == "1H":
             vel = max(atr_val * 0.50, mid * self.garch_sigma * 2.4, mid * 0.0030)
